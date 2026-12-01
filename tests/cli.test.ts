@@ -4,12 +4,14 @@ import {
   isDirectCliInvocation,
   readPackageVersion
 } from "../src/cli.js";
+import { loadConfig } from "../src/config.js";
 import { operationCommandPath } from "../src/operation-command.js";
 import { loadOperations, type ApiOperation } from "../src/openapi.js";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 let testConfigCounter = 0;
 
@@ -47,6 +49,32 @@ describe("CLI command surface", () => {
     expect(findCommandPath(program, ["assets", "hosts", "token"])).toBeTruthy();
   });
 
+  it("shows generated asset commands in group help and accepts their options at the CLI entry point", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "jms-cli-entry-"));
+    const cliPath = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^JMS_/i.test(name)));
+    env.JMS_CONFIG = join(directory, "config.json");
+
+    const runCli = (...args: string[]): string => {
+      const result = spawnSync(process.execPath, ["--import", "tsx", cliPath, ...args], {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        encoding: "utf8",
+        env
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout;
+    };
+
+    try {
+      expect(runCli("help", "assets")).toContain("match [options]");
+      expect(runCli(
+        "assets", "hosts", "match", "--host", "jumpserver.example.test", "--name", "web", "--limit", "20", "--dry-run"
+      )).toContain("https://jumpserver.example.test/api/v1/assets/hosts/?name=web&limit=20");
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+
   it("collapses repeated OpenAPI tag segments in command paths", () => {
     const operations = loadOperations();
     const program = buildTestProgram({ operations });
@@ -76,6 +104,21 @@ describe("CLI command surface", () => {
       await writeFile(packageJsonPath, JSON.stringify({ version: "9.8.7" }));
 
       expect(readPackageVersion(packageJsonPath)).toBe("9.8.7");
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+
+  it("reports invalid package metadata when the JSON is null", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "jms-package-"));
+    const packageJsonPath = join(directory, "package.json");
+
+    try {
+      await writeFile(packageJsonPath, "null");
+
+      expect(() => readPackageVersion(packageJsonPath)).toThrow(
+        `Unable to read package version from ${packageJsonPath}`
+      );
     } finally {
       await rm(directory, { force: true, recursive: true });
     }
@@ -148,6 +191,27 @@ describe("CLI command surface", () => {
       await symlink(target, linkedBin);
 
       expect(isDirectCliInvocation(pathToFileURL(target).href, linkedBin)).toBe(true);
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+
+  it("loads only known non-empty string values from saved config", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "jms-config-"));
+    const configPath = join(directory, "config.json");
+
+    try {
+      await writeFile(configPath, JSON.stringify({
+        host: "saved-host.example.test",
+        accessKeyId: null,
+        accessKeySecret: false,
+        token: "saved-token",
+        privateToken: "",
+        org: 123,
+        ignored: "value"
+      }));
+
+      expect(loadConfig(configPath)).toEqual({ host: "saved-host.example.test", token: "saved-token" });
     } finally {
       await rm(directory, { force: true, recursive: true });
     }

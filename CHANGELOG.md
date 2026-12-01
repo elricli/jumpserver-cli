@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.10 — 2026-12-01
+
+### Changed
+
+- Register Operation Commands when their top-level command group is requested to reduce CLI startup time.
+
+### Fixed
+
+- Validate OpenAPI metadata before generating the Operation Catalog and identify the affected operation and field when validation fails.
+- Validate saved configuration and package version metadata at their JSON entry points.
+
 ## 0.1.9 — 2026-11-10
 
 ### Fixed

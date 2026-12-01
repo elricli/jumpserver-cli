@@ -81,6 +81,27 @@ describe("OpenAPI operation toolchain", () => {
     expect((await readdir(directory)).sort()).toEqual(["api.json", "generated-operations.ts"]);
   });
 
+  it("rejects invalid nested parameter metadata before replacing the catalog", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "jumpserver-openapi-toolchain-"));
+    temporaryDirectories.push(directory);
+    const apiPath = join(directory, "api.json");
+    const outputPath = join(directory, "generated-operations.ts");
+    const invalidSwagger = swaggerFixture([{
+      name: "search",
+      in: "query",
+      type: "array",
+      items: { type: 42 }
+    }]);
+    await writeFile(apiPath, JSON.stringify(invalidSwagger));
+    await writeFile(outputPath, "previous catalog");
+
+    await expect(generateOperationCatalog(apiPath, outputPath)).rejects.toThrow(
+      "Invalid Swagger schema.items.type for search in GET /widgets/: expected a string."
+    );
+    expect(await readFile(outputPath, "utf8")).toBe("previous catalog");
+    expect((await readdir(directory)).sort()).toEqual(["api.json", "generated-operations.ts"]);
+  });
+
   it("runs the generator when generated-operations.ts does not exist", async () => {
     const workspace = await createIsolatedWorkspace("jumpserver-generator-");
     const generatedModule = resolve(ROOT, "src/generated-operations.ts");
@@ -147,7 +168,9 @@ function runTypeScript(workspace: string, script: string) {
   });
 }
 
-function swaggerFixture() {
+function swaggerFixture(
+  parameters: unknown[] = [{ name: "search", in: "query", required: false, type: "string" }]
+) {
   return {
     swagger: "2.0",
     basePath: "/api/v2",
@@ -157,7 +180,7 @@ function swaggerFixture() {
           operationId: "widgets_read",
           tags: ["widgets"],
           summary: "Read widgets",
-          parameters: [{ name: "search", in: "query", required: false, type: "string" }]
+          parameters
         }
       }
     }

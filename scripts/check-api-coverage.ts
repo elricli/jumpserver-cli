@@ -48,7 +48,7 @@ const report = {
   ok,
   rawApiJson: sourceOperations ? "checked" : "not present",
   apiCatalogStatus: catalogAssessment.status,
-  ...(catalogAssessment.sourceOperationCount === undefined
+  ...(catalogAssessment.status === "not-checked"
     ? {}
     : { sourceOperationCount: catalogAssessment.sourceOperationCount }),
   generatedOperationCount: catalogAssessment.generatedOperationCount,

@@ -33,6 +33,7 @@ import {
   tokenConfig,
   type CliConfig
 } from "./config.js";
+import { isPlainObject } from "./json.js";
 import { type ApiOperation, findOperation, loadOperations } from "./openapi.js";
 import {
   assetListOperation,
@@ -337,6 +338,10 @@ function resolveTerminalColumns(...candidates: Array<number | undefined>): numbe
 }
 
 export function buildProgram(options: BuildProgramOptions = {}): Command {
+  return createProgram(options, "eager");
+}
+
+function createProgram(options: BuildProgramOptions, operationRegistration: "eager" | "deferred"): Command {
   const operations = options.operations ?? loadOperations();
   const stdout = options.stdout ?? ((value: string) => process.stdout.write(value));
   const stderr = options.stderr ?? ((value: string) => process.stderr.write(value));
@@ -481,7 +486,7 @@ export function buildProgram(options: BuildProgramOptions = {}): Command {
 
   registerDatabaseTokenCommand(program, operations, context);
   registerHostTokenCommand(program, operations, context);
-  registerOperationCommands(program, operations, context);
+  registerOperationCommands(program, operations, context, operationRegistration);
 
   return program;
 }
@@ -524,29 +529,80 @@ function runUpgradeProcess(command: string, args: string[]): Promise<number> {
   });
 }
 
-function registerOperationCommands(parent: Command, operations: ApiOperation[], context: RunContext): void {
-  const existingPaths = new Set(operations.map((operation) => operationCommandPath(operation).join(" ")));
-  const assetLists = operations.flatMap((operation) => {
+interface OperationCommandDefinition {
+  operation: ApiOperation;
+  path: string[];
+}
+
+function registerOperationCommands(
+  parent: Command,
+  operations: ApiOperation[],
+  context: RunContext,
+  registration: "eager" | "deferred"
+): void {
+  const definitions: OperationCommandDefinition[] = operations.map((operation) => ({
+    operation,
+    path: operationCommandPath(operation)
+  }));
+  const existingPaths = new Set(definitions.map(({ path }) => path.join(" ")));
+  for (const operation of operations) {
     const list = assetListOperation(operation);
-    return list && !existingPaths.has(operationCommandPath(list).join(" ")) ? [list] : [];
-  });
-  for (const operation of [...operations, ...assetLists]) {
-    const path = operationCommandPath(operation);
-    const operationCommand = getOrCreateCommandPath(parent, path);
-    operationCommand.description(describeOperationCommand(operation));
-    addRequestOptions(operationCommand, operation);
-    const queryOptionBindings = operationQueryOptionBindings(
-      operation,
-      registeredOptionFlagNames(operationCommand)
-    );
-    addOperationQueryOptions(operationCommand, queryOptionBindings);
-    operationCommand.action(async (commandOptions: RequestCommandOptions, command: Command) => {
-      await runOperation(operation, commandOptions, command, context, queryOptionBindings);
-    });
-    operationCommand.addHelpText("after", operationHelpDetails(operation, queryOptionBindings));
-    if (assetListOperation(operation)) {
-      operationCommand.addHelpText("after", "\nWith --limit, --offset, or --all, uses the asset list API to bypass the server's suggestion cap.\n");
+    if (!list) {
+      continue;
     }
+    const path = operationCommandPath(list);
+    if (!existingPaths.has(path.join(" "))) {
+      definitions.push({ operation: list, path });
+    }
+  }
+
+  if (registration === "eager" || definitions.some(({ path }) => path.length < 2)) {
+    for (const definition of definitions) {
+      registerOperationCommand(parent, definition, context);
+    }
+    return;
+  }
+
+  const definitionsByGroup = new Map<Command, OperationCommandDefinition[]>();
+  for (const definition of definitions) {
+    const group = getOrCreateCommandPath(parent, definition.path.slice(0, 1));
+    const pending = definitionsByGroup.get(group);
+    if (pending) {
+      pending.push(definition);
+    } else {
+      definitionsByGroup.set(group, [definition]);
+      group.addHelpText("before", () => {
+        registerGroup(group);
+        return "";
+      });
+    }
+  }
+  parent.hook("preSubcommand", (_parent, group) => registerGroup(group));
+
+  function registerGroup(group: Command): void {
+    const pending = definitionsByGroup.get(group);
+    if (pending) {
+      for (const definition of pending) {
+        registerOperationCommand(parent, definition, context);
+      }
+      definitionsByGroup.delete(group);
+    }
+  }
+}
+
+function registerOperationCommand(parent: Command, definition: OperationCommandDefinition, context: RunContext): void {
+  const { operation, path } = definition;
+  const command = getOrCreateCommandPath(parent, path);
+  command.description(describeOperationCommand(operation, path));
+  addRequestOptions(command, operation);
+  const queryOptionBindings = operationQueryOptionBindings(operation, registeredOptionFlagNames(command));
+  addOperationQueryOptions(command, queryOptionBindings);
+  command.action(async (commandOptions: RequestCommandOptions, invokedCommand: Command) => {
+    await runOperation(operation, commandOptions, invokedCommand, context, queryOptionBindings);
+  });
+  command.addHelpText("after", operationHelpDetails(operation, path, queryOptionBindings));
+  if (assetListOperation(operation)) {
+    command.addHelpText("after", "\nWith --limit, --offset, or --all, uses the asset list API to bypass the server's suggestion cap.\n");
   }
 }
 
@@ -615,8 +671,7 @@ function describeCommandGroup(path: string[]): string {
   return GROUP_DESCRIPTIONS.get(path.join(" ")) ?? `${resourceLabel(path)} commands`;
 }
 
-function describeOperationCommand(operation: ApiOperation): string {
-  const path = operationCommandPath(operation);
+function describeOperationCommand(operation: ApiOperation, path: string[]): string {
   const action = path[path.length - 1] ?? operation.method.toLowerCase();
   const resource = lowerFirst(operationResourceLabel(operation, path.slice(0, -1)));
   return actionPhrase(action, resource);
@@ -658,6 +713,7 @@ function actionPhrase(action: string, resource: string): string {
 
 function operationHelpDetails(
   operation: ApiOperation,
+  path: string[],
   queryOptionBindings: readonly QueryOptionBinding[]
 ): string {
   return [
@@ -668,7 +724,7 @@ function operationHelpDetails(
     `  Body: ${formatBodyHelp(operation)}`,
     "",
     "Example:",
-    `  jms ${operationCommandPath(operation).join(" ")}${exampleArguments(operation, queryOptionBindings)}`
+    `  jms ${path.join(" ")}${exampleArguments(operation, queryOptionBindings)}`
   ].join("\n");
 }
 
@@ -2894,10 +2950,6 @@ function summarizeJsonError(payload: unknown): string {
   return "服务端返回错误";
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function filterOperations(
   operations: ApiOperation[],
   options: { tag?: string; search?: string }
@@ -3259,8 +3311,8 @@ export function isDirectCliInvocation(metaUrl: string, argv1: string | undefined
 }
 
 export function readPackageVersion(packageJsonPath = resolvePackageJsonPath()): string {
-  const payload = JSON.parse(readFileSync(packageJsonPath, "utf8")) as { version?: unknown };
-  if (typeof payload.version !== "string" || payload.version.length === 0) {
+  const payload: unknown = JSON.parse(readFileSync(packageJsonPath, "utf8"));
+  if (!isPlainObject(payload) || typeof payload.version !== "string" || payload.version.length === 0) {
     throw new Error(`Unable to read package version from ${packageJsonPath}`);
   }
   return payload.version;
@@ -3279,7 +3331,7 @@ function realPath(path: string): string {
 }
 
 if (isDirectCliInvocation(import.meta.url, process.argv[1])) {
-  buildProgram().parseAsync(process.argv).catch((error: unknown) => {
+  createProgram({}, "deferred").parseAsync(process.argv).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`${message}\n`);
     process.exitCode = 1;

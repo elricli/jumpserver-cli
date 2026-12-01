@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isPlainObject } from "./json.js";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
 
@@ -29,88 +30,88 @@ export interface ApiOperation {
   bodySchema?: ParameterSchema;
 }
 
-export interface SwaggerDocument {
-  basePath?: string;
-  paths?: Record<string, SwaggerPathItem>;
-}
-
-interface SwaggerPathItem {
-  parameters?: SwaggerParameter[];
-  [method: string]: SwaggerOperation | SwaggerParameter[] | undefined;
-}
-
-interface SwaggerOperation {
-  operationId?: string;
-  tags?: string[];
-  summary?: string;
-  parameters?: SwaggerParameter[];
-}
-
 interface SwaggerParameter {
-  name?: string;
-  in?: string;
-  required?: boolean;
-  type?: string;
-  schema?: SwaggerSchema;
-  items?: SwaggerSchema;
+  kind: "query" | "path" | "body";
+  parameter: OperationParameter;
 }
 
-interface SwaggerSchema {
-  type?: string;
-  $ref?: string;
-  items?: SwaggerSchema;
-}
-
-const METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
-const SUPPORTED_PARAMETER_LOCATIONS = new Set(["query", "path", "body"]);
+const METHODS = new Map<string, HttpMethod>([
+  ["get", "GET"],
+  ["post", "POST"],
+  ["put", "PUT"],
+  ["patch", "PATCH"],
+  ["delete", "DELETE"],
+  ["head", "HEAD"],
+  ["options", "OPTIONS"]
+]);
 
 export function loadOperationsFromFile(apiPath: string): ApiOperation[] {
-  const document = JSON.parse(readFileSync(apiPath, "utf8")) as SwaggerDocument;
+  const document: unknown = JSON.parse(readFileSync(apiPath, "utf8"));
   return extractOperations(document);
 }
 
-export function extractOperations(document: SwaggerDocument): ApiOperation[] {
-  const operations: ApiOperation[] = [];
-  const basePath = document.basePath ?? "/api/v1";
+export function extractOperations(document: unknown): ApiOperation[] {
+  if (!isPlainObject(document)) {
+    throw new Error("Invalid Swagger document: expected an object.");
+  }
+  const paths = document.paths ?? {};
+  if (!isPlainObject(paths)) {
+    throw new Error("Invalid Swagger paths: expected an object.");
+  }
 
-  for (const [path, pathItem] of Object.entries(document.paths ?? {})) {
+  const operations: ApiOperation[] = [];
+  const basePath = optionalString(document.basePath, "basePath") ?? "/api/v1";
+
+  for (const [path, pathItem] of Object.entries(paths)) {
+    if (path.startsWith("x-")) {
+      continue;
+    }
+    if (!isPlainObject(pathItem)) {
+      throw new Error(`Invalid Swagger path item for ${path}: expected an object.`);
+    }
+
     for (const [rawMethod, operation] of Object.entries(pathItem)) {
-      if (!METHODS.has(rawMethod)) {
+      const method = METHODS.get(rawMethod);
+      if (!method) {
         continue;
       }
 
-      if (!operation || Array.isArray(operation)) {
-        throw new Error(`Invalid operation for ${rawMethod.toUpperCase()} ${path}`);
+      const label = `${method} ${path}`;
+      if (!isPlainObject(operation)) {
+        throw new Error(`Invalid operation for ${label}`);
       }
 
-      if (!operation.operationId) {
-        throw new Error(`Missing operationId for ${rawMethod.toUpperCase()} ${path}`);
+      const operationId = optionalString(operation.operationId, `operationId for ${label}`);
+      if (!operationId) {
+        throw new Error(`Missing operationId for ${label}`);
       }
 
-      const parameters = mergeSwaggerParameters(pathItem.parameters ?? [], operation.parameters ?? []);
-      assertSupportedParameters(parameters, rawMethod, path);
+      const parameters = mergeSwaggerParameters(
+        parseParameters(pathItem.parameters, label),
+        parseParameters(operation.parameters, label)
+      );
       const declaredPathParameters = parameters
-        .filter((parameter) => parameter.in === "path" && parameter.name)
-        .map(toOperationParameter);
+        .filter(({ kind }) => kind === "path")
+        .map(({ parameter }) => parameter);
       const inferredPathParameters = extractTemplateParameters(path)
         .filter((name) => !declaredPathParameters.some((parameter) => parameter.name === name))
         .map((name) => ({ name, required: true }));
-      const bodyParameter = parameters.find((parameter) => parameter.in === "body");
-      const bodySchema = bodyParameter ? schemaFromParameter(bodyParameter) : undefined;
+      const bodyParameter = parameters.find(({ kind }) => kind === "body")?.parameter;
+      const tags = optionalArray(operation.tags, `tags for ${label}`);
 
       operations.push({
-        method: rawMethod.toUpperCase() as HttpMethod,
+        method,
         path,
         basePath,
-        operationId: operation.operationId,
-        tag: operation.tags?.[0] ?? "default",
-        summary: operation.summary ?? operation.operationId,
+        operationId,
+        tag: optionalString(tags[0], `first tag for ${label}`) ?? "default",
+        summary: optionalString(operation.summary, `summary for ${label}`) ?? operationId,
         queryParameters: parameters
-          .filter((parameter) => parameter.in === "query" && parameter.name)
-          .map(toOperationParameter),
+          .filter(({ kind }) => kind === "query")
+          .map(({ parameter }) => parameter),
         pathParameters: [...declaredPathParameters, ...inferredPathParameters],
-        ...(bodyParameter ? { bodyRequired: Boolean(bodyParameter.required) } : {}),
-        ...(bodySchema ? { bodySchema } : {})
+        ...(bodyParameter ? { bodyRequired: bodyParameter.required } : {}),
+        ...(bodyParameter?.schema ? { bodySchema: bodyParameter.schema } : {})
       });
     }
   }
@@ -134,36 +135,21 @@ export function resolveApiJsonPath(): string {
 }
 
 function extractTemplateParameters(path: string): string[] {
-  return [...path.matchAll(/\{([^}]+)\}/g)].map((match) => {
-    const name = match[1];
-    if (!name) {
-      throw new Error(`Invalid empty path template in ${path}`);
-    }
-    return name;
-  });
+  return path.match(/\{[^}]+\}/g)?.map((segment) => segment.slice(1, -1)) ?? [];
 }
 
 function mergeSwaggerParameters(
-  inherited: SwaggerParameter[],
-  operationParameters: SwaggerParameter[]
+  inherited: readonly SwaggerParameter[],
+  operationParameters: readonly SwaggerParameter[]
 ): SwaggerParameter[] {
   const merged = [...inherited];
-  const indexes = new Map<string, number>();
-
-  for (const [index, parameter] of merged.entries()) {
-    const key = swaggerParameterKey(parameter);
-    if (key) {
-      indexes.set(key, index);
-    }
-  }
+  const indexes = new Map(inherited.map((parameter, index) => [swaggerParameterKey(parameter), index]));
 
   for (const parameter of operationParameters) {
     const key = swaggerParameterKey(parameter);
-    const inheritedIndex = key ? indexes.get(key) : undefined;
+    const inheritedIndex = indexes.get(key);
     if (inheritedIndex === undefined) {
-      if (key) {
-        indexes.set(key, merged.length);
-      }
+      indexes.set(key, merged.length);
       merged.push(parameter);
     } else {
       merged[inheritedIndex] = parameter;
@@ -173,52 +159,47 @@ function mergeSwaggerParameters(
   return merged;
 }
 
-function swaggerParameterKey(parameter: SwaggerParameter): string | undefined {
-  return parameter.in && parameter.name ? `${parameter.in}\0${parameter.name}` : undefined;
+function swaggerParameterKey({ kind, parameter }: SwaggerParameter): string {
+  return `${kind}\0${parameter.name}`;
 }
 
-function assertSupportedParameters(
-  parameters: SwaggerParameter[],
-  rawMethod: string,
-  path: string
-): void {
-  for (const parameter of parameters) {
-    if (!parameter.name?.trim()) {
+function parseParameters(value: unknown, operationLabel: string): SwaggerParameter[] {
+  return optionalArray(value, `parameters for ${operationLabel}`).map((input) => {
+    if (!isPlainObject(input)) {
+      throw new Error(`Invalid Swagger parameter for ${operationLabel}: expected an object.`);
+    }
+    const { name, in: kind, required } = input;
+    if (typeof name !== "string" || !name.trim()) {
+      throw new Error(`Swagger parameter is missing a name for ${operationLabel}`);
+    }
+    if (kind !== "query" && kind !== "path" && kind !== "body") {
       throw new Error(
-        `Swagger parameter is missing a name for ${rawMethod.toUpperCase()} ${path}`
+        `Unsupported Swagger parameter location "${typeof kind === "string" ? kind : ""}" for ${operationLabel}: ${name}`
       );
     }
-    if (!parameter.in || !SUPPORTED_PARAMETER_LOCATIONS.has(parameter.in)) {
-      throw new Error(
-        `Unsupported Swagger parameter location "${parameter.in ?? ""}" for ${rawMethod.toUpperCase()} ${path}: ${parameter.name}`
-      );
+    if (required != null && typeof required !== "boolean") {
+      throw new Error(`Invalid Swagger required flag for ${name} in ${operationLabel}: expected a boolean.`);
     }
-  }
+
+    const schema = parseSchema(input.schema ?? input, `${name} in ${operationLabel}`);
+    return {
+      kind,
+      parameter: {
+        name,
+        required: required ?? false,
+        ...(Object.keys(schema).length > 0 ? { schema } : {})
+      }
+    };
+  });
 }
 
-function toOperationParameter(parameter: SwaggerParameter): OperationParameter {
-  if (!parameter.name) {
-    throw new Error("Swagger parameter is missing name");
+function parseSchema(value: unknown, label: string, field = "schema"): ParameterSchema {
+  if (!isPlainObject(value)) {
+    throw new Error(`Invalid Swagger ${field} for ${label}: expected an object.`);
   }
-
-  const schema = schemaFromParameter(parameter);
-  return {
-    name: parameter.name,
-    required: Boolean(parameter.required),
-    ...(schema ? { schema } : {})
-  };
-}
-
-function schemaFromParameter(parameter: SwaggerParameter): ParameterSchema | undefined {
-  const source = parameter.schema ?? parameter;
-  const ref = "$ref" in source ? source.$ref : undefined;
-  const type = source.type;
-  const items = source.items ? schemaFromSwaggerSchema(source.items) : undefined;
-
-  if (!ref && !type && !items) {
-    return undefined;
-  }
-
+  const type = optionalString(value.type, `${field}.type for ${label}`);
+  const ref = optionalString(value.$ref, `${field}.$ref for ${label}`);
+  const items = value.items == null ? undefined : parseSchema(value.items, label, `${field}.items`);
   return {
     ...(type ? { type } : {}),
     ...(ref ? { ref } : {}),
@@ -226,12 +207,22 @@ function schemaFromParameter(parameter: SwaggerParameter): ParameterSchema | und
   };
 }
 
-function schemaFromSwaggerSchema(schema: SwaggerSchema): ParameterSchema {
-  const ref = schema.$ref;
-  const items = schema.items ? schemaFromSwaggerSchema(schema.items) : undefined;
-  return {
-    ...(schema.type ? { type: schema.type } : {}),
-    ...(ref ? { ref } : {}),
-    ...(items ? { items } : {})
-  };
+function optionalString(value: unknown, label: string): string | undefined {
+  if (value == null) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new Error(`Invalid Swagger ${label}: expected a string.`);
+  }
+  return value;
+}
+
+function optionalArray(value: unknown, label: string): unknown[] {
+  if (value == null) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw new Error(`Invalid Swagger ${label}: expected an array.`);
+  }
+  return value;
 }

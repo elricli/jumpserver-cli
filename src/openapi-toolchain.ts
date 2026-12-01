@@ -8,21 +8,26 @@ import {
   type ParameterSchema
 } from "./openapi-parser.js";
 
-export type OperationCatalogStatus = "matched" | "out-of-sync" | "not-checked";
+type DuplicateKind = "duplicate-source" | "duplicate-generated";
 
-export interface OperationCatalogDifference {
-  kind: "missing" | "unexpected" | "changed" | "duplicate-source" | "duplicate-generated";
+export type OperationCatalogDifference = {
   operationId: string;
-  expected?: ApiOperation;
-  actual?: ApiOperation;
-}
+} & (
+  | { kind: "missing"; expected: ApiOperation }
+  | { kind: "unexpected"; actual: ApiOperation }
+  | { kind: "changed"; expected: ApiOperation; actual: ApiOperation }
+  | { kind: DuplicateKind }
+);
 
-export interface OperationCatalogAssessment {
-  status: OperationCatalogStatus;
-  sourceOperationCount?: number;
+export type OperationCatalogAssessment = {
   generatedOperationCount: number;
   differences: OperationCatalogDifference[];
-}
+} & (
+  | { status: "not-checked" }
+  | { status: "matched" | "out-of-sync"; sourceOperationCount: number }
+);
+
+export type OperationCatalogStatus = OperationCatalogAssessment["status"];
 
 export function assessOperationCatalog(
   sourceOperations: readonly ApiOperation[] | undefined,
@@ -122,7 +127,7 @@ async function writeOperationCatalogAtomically(outputPath: string, content: stri
 function indexOperations(
   operations: readonly ApiOperation[],
   index: Map<string, ApiOperation>,
-  duplicateKind: "duplicate-source" | "duplicate-generated",
+  duplicateKind: DuplicateKind,
   differences: OperationCatalogDifference[]
 ): void {
   for (const operation of operations) {

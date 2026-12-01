@@ -2,24 +2,22 @@ import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import type { CredentialSource } from "./authentication-mode.js";
+import { isPlainObject } from "./json.js";
 
-export interface CliConfig {
+export interface CliConfig extends CredentialSource {
   host?: string | undefined;
-  accessKeyId?: string | undefined;
-  accessKeySecret?: string | undefined;
-  token?: string | undefined;
-  privateToken?: string | undefined;
   org?: string | undefined;
 }
 
-const CONFIG_KEYS = new Set([
+const CONFIG_KEYS = [
   "host",
   "accessKeyId",
   "accessKeySecret",
   "token",
   "privateToken",
   "org"
-]);
+] satisfies Array<keyof CliConfig>;
 
 export function resolveConfigPath(
   explicitPath: string | undefined,
@@ -42,18 +40,11 @@ export function loadConfig(configPath: string): CliConfig {
     return {};
   }
 
-  const parsed = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+  const parsed: unknown = JSON.parse(readFileSync(configPath, "utf8"));
   if (!isPlainObject(parsed)) {
     throw new Error(`Invalid config file: ${configPath}`);
   }
-
-  const config: CliConfig = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    if (CONFIG_KEYS.has(key) && typeof value === "string" && value.length > 0) {
-      config[key as keyof CliConfig] = value;
-    }
-  }
-  return config;
+  return pickConfigFields(parsed);
 }
 
 export async function saveConfig(configPath: string, config: CliConfig): Promise<void> {
@@ -63,7 +54,7 @@ export async function saveConfig(configPath: string, config: CliConfig): Promise
 }
 
 export function tokenConfig(updates: CliConfig & { token: string }): CliConfig {
-  return stripUndefined({
+  return pickConfigFields({
     host: updates.host,
     token: updates.token,
     org: updates.org
@@ -73,7 +64,7 @@ export function tokenConfig(updates: CliConfig & { token: string }): CliConfig {
 export function accessKeyConfig(
   updates: CliConfig & { accessKeyId: string; accessKeySecret: string }
 ): CliConfig {
-  return stripUndefined({
+  return pickConfigFields({
     host: updates.host,
     accessKeyId: updates.accessKeyId,
     accessKeySecret: updates.accessKeySecret,
@@ -81,12 +72,13 @@ export function accessKeyConfig(
   });
 }
 
-function stripUndefined(config: CliConfig): CliConfig {
-  return Object.fromEntries(
-    Object.entries(config).filter(([, value]) => value !== undefined && value !== "")
-  ) as CliConfig;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function pickConfigFields(input: Record<string, unknown>): CliConfig {
+  const config: CliConfig = {};
+  for (const key of CONFIG_KEYS) {
+    const value = input[key];
+    if (Object.hasOwn(input, key) && typeof value === "string" && value.length > 0) {
+      config[key] = value;
+    }
+  }
+  return config;
 }
